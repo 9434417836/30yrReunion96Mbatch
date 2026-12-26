@@ -130,15 +130,18 @@ th{font-weight:600;color:var(--muted)}td a{color:inherit}
 
   <section class="card hidden" id="photos">
     <h2>Journey photos</h2>
-    <p>Share a snap from the road. Everyone with this invite link sees it.</p>
-    <label for="caption">Caption (optional)</label>
-    <input type="text" id="caption" maxlength="120" placeholder="Chai stop on the way!">
-    <input type="file" id="phFile" accept="image/*" multiple class="sr" tabindex="-1" aria-hidden="true">
-    <button class="btn go" id="phBtn" type="button">Share a journey photo</button>
-    <p class="small" id="phMsg" role="status" style="margin:10px 0 0"></p>
-    <div class="gal" id="gal"></div>
-    <p class="small" id="phNote">No photos yet. Checking every 20 seconds.</p>
-    <p class="small">Photos stay online for about 6 hours while anyone in the gang has this page open. Your phone keeps every photo it has seen, and you can save any of them.</p>
+    <p>Share your snaps from the road in our reunion WhatsApp group — everyone with this link sees them.</p>
+    <a class="btn go" id="albumBtn" href="https://chat.whatsapp.com/D7ZmLHxzeyDIRtFzYi5xOj" target="_blank" rel="noopener" style="display:inline-block;text-decoration:none">📷 Open the photo WhatsApp group</a>
+    <p class="small" style="margin:12px 0 0">Opens our reunion WhatsApp group — post your photos there and everyone can see them.</p>
+    <!-- Old in-page uploader hidden (ntfy relay was unreliable); kept so the page script keeps working. -->
+    <div style="display:none" aria-hidden="true">
+      <input type="text" id="caption" maxlength="120">
+      <input type="file" id="phFile" accept="image/*" multiple class="sr" tabindex="-1">
+      <button id="phBtn" type="button"></button>
+      <p id="phMsg" role="status"></p>
+      <div class="gal" id="gal"></div>
+      <p id="phNote"></p>
+    </div>
   </section>
 
   <section class="card hidden" id="board">
@@ -285,7 +288,7 @@ function send(stage, d, lat, lng) {
   const p = { i: st.id, n: st.name, d: Math.round(d * 10) / 10, s: stage, t: Date.now() };
   if (lat != null && stage !== "arrived") { p.la = Math.round(lat * 100) / 100; p.lo = Math.round(lng * 100) / 100; }
   seal(p).then(m => fetch(CONFIG.relay + "/", { method: "POST", body: JSON.stringify({ topic: group.topic, message: m }) }))
-    .then(() => setTimeout(poll, 1500)).catch(() => {});
+    .catch(() => {});
 }
 
 function onPos(p) {
@@ -339,22 +342,30 @@ $("stop").onclick = stop;
 
 /* ---- who's on the way ---- */
 function ago(t) { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "now" : m < 60 ? m + " min ago" : Math.round(m / 60) + " h ago"; }
-let polling = false;
-async function poll() {
-  if (!group || polling) return; polling = true;
+let wayPeople = {}, waySrc = null, wayTimer = null;
+async function startStream() {
+  if (!group || waySrc) return;
   try {
-    const r = await fetch(CONFIG.relay + "/" + group.topic + "/json?poll=1&since=12h");
-    const people = {};
-    for (const l of (await r.text()).split("\n")) {
+    waySrc = new EventSource(CONFIG.relay + "/" + group.topic + "/sse?since=12h");
+    waySrc.onmessage = async (ev) => {
       try {
-        const m = JSON.parse(l); if (m.event !== "message") continue;
+        const m = JSON.parse(ev.data); if (m.event !== "message") return;
         const p = await unseal(m.message);
-        if (p && p.k === "photo") { gotPhoto(m, p); continue; }
-        if (!p || typeof p.i !== "string" || typeof p.n !== "string") continue;
-        if (!people[p.i] || people[p.i].t < p.t) people[p.i] = p;
+        if (!p || p.k === "photo") return;
+        if (typeof p.i !== "string" || typeof p.n !== "string") return;
+        if (!wayPeople[p.i] || wayPeople[p.i].t < p.t) { wayPeople[p.i] = p; renderWay(); }
       } catch (e) {}
-    }
-    const list = Object.values(people).sort((a, b) => ((a.s === "arrived") - (b.s === "arrived")) || a.d - b.d);
+    };
+    waySrc.onerror = () => {};
+    if (!wayTimer) wayTimer = setInterval(renderWay, 20000);
+    renderWay();
+  } catch (e) { $("bNote").textContent = "Live updates aren't supported on this browser."; }
+}
+function renderWay() {
+  try {
+    const cut = Date.now() - 25 * 60000;
+    const list = Object.values(wayPeople).filter(p => (+p.t || 0) >= cut)
+      .sort((a, b) => ((a.s === "arrived") - (b.s === "arrived")) || a.d - b.d);
     const rows = $("rows"); rows.textContent = "";
     list.forEach(p => {
       const tr = rows.insertRow(), here = p.s === "arrived";
@@ -369,9 +380,8 @@ async function poll() {
     });
     const n = list.filter(p => p.s === "arrived").length;
     drawPhotos(); keepAlive();
-    $("bNote").textContent = list.length ? (list.length - n) + " on the way, " + n + " arrived. Tap a distance to see roughly where." : "No one is sharing yet. Checking every 20 seconds.";
-  } catch (e) { $("bNote").textContent = "Couldn't check just now. Trying again in 20 seconds."; }
-  polling = false;
+    $("bNote").textContent = list.length ? (list.length - n) + " on the way, " + n + " arrived. Tap a distance to see roughly where." : "No one is sharing yet — your position updates live as people start out.";
+  } catch (e) {}
 }
 
 /* ---- journey photos: shrunk on the phone, encrypted, sent as a relay attachment ---- */
@@ -559,7 +569,7 @@ openGroup().then(g => {
   $("shareNote").textContent = group
     ? "This location sharing is only for our reunion on 26th December. When you tap start, everyone with this invite link sees your name, how far you are and a rough map spot (within about 1 km). Sharing stops when you arrive or close this page."
     : "Your location stays on your phone.";
-  if (group) { $("startPrivate").classList.add("hidden"); $("photos").classList.remove("hidden"); $("board").classList.remove("hidden"); loadPhotos().then(poll); setInterval(poll, 20000); }
+  if (group) { $("startPrivate").classList.add("hidden"); $("photos").classList.remove("hidden"); $("board").classList.remove("hidden"); loadPhotos(); startStream(); }
   else {
     $("startShare").classList.add("hidden");
     $("startPrivate").textContent = "Start";
