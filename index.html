@@ -283,12 +283,12 @@ function check(d, acc, lat, lng) {
 }
 
 function send(stage, d, lat, lng) {
-  if (preview || !st.share || !group) return;
+  if (preview || !st.share || !group) { dbg("SEND skipped: " + (preview?"preview ":"") + (!st.share?"not-sharing ":"") + (!group?"no-group":"")); return; }
   lastSent = { t: Date.now(), d };
   const p = { i: st.id, n: st.name, d: Math.round(d * 10) / 10, s: stage, t: Date.now() };
   if (lat != null && stage !== "arrived") { p.la = Math.round(lat * 100) / 100; p.lo = Math.round(lng * 100) / 100; }
   seal(p).then(m => fetch(CONFIG.relay + "/", { method: "POST", body: JSON.stringify({ topic: group.topic, message: m }) }))
-    .catch(() => {});
+    .then(r => dbg("PUBLISH ok? " + r.ok + " HTTP " + r.status)).catch(e => dbg("PUBLISH FAILED: " + e));
 }
 
 function onPos(p) {
@@ -301,7 +301,7 @@ function onPos(p) {
   check(d, ac, la, lo);
   if (watch !== null && (!lastSent || (Date.now() - lastSent.t > 60000 && Math.abs(lastSent.d - d) >= 0.5) || Date.now() - lastSent.t > 600000)) send("way", d, la, lo);
 }
-function onErr(e) {
+function onErr(e) { dbg("GEO error code=" + e.code);
   const m = e.code === 1 ? "Location is blocked for this page. Allow location for this site in your browser settings, then tap Start again."
     : e.code === 3 ? "Still looking for GPS. Step outside or wait a moment." : "Couldn't read your location just now. It'll keep trying.";
   $("err").textContent = m; $("acc").textContent = m;
@@ -343,20 +343,39 @@ $("stop").onclick = stop;
 /* ---- who's on the way ---- */
 function ago(t) { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "now" : m < 60 ? m + " min ago" : Math.round(m / 60) + " h ago"; }
 let wayPeople = {}, waySrc = null, wayTimer = null;
+const dbgN = { raw: 0, msg: 0 };
+function dbg(t) {
+  try {
+    let d = document.getElementById("dbgbox");
+    if (!d) {
+      d = document.createElement("div"); d.id = "dbgbox";
+      d.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:99999;background:rgba(0,0,0,.88);color:#3f6;font:11px/1.45 monospace;padding:6px 8px;max-height:40vh;overflow:auto;white-space:pre-wrap;border-top:2px solid #3f6";
+      (document.body || document.documentElement).appendChild(d);
+    }
+    d.textContent = (new Date().toLocaleTimeString() + "  " + t + "\n" + d.textContent).slice(0, 4000);
+  } catch (e) {}
+}
 async function startStream() {
   if (!group || waySrc) return;
   try {
+    dbg("STREAM connecting · group " + (group ? "OK" : "NULL") + " · topic " + (group ? group.topic.slice(0,16) : "-"));
     waySrc = new EventSource(CONFIG.relay + "/" + group.topic + "/sse?since=12h");
+    waySrc.onopen = () => dbg("STREAM open");
     waySrc.onmessage = async (ev) => {
       try {
-        const m = JSON.parse(ev.data); if (m.event !== "message") return;
+        dbgN.raw++;
+        const m = JSON.parse(ev.data);
+        if (m.event !== "message") { dbg("rx#" + dbgN.raw + " type=" + (m.event || "?")); return; }
         const p = await unseal(m.message);
-        if (!p || p.k === "photo") return;
+        if (!p) { dbg("rx#" + dbgN.raw + " decrypt-fail"); return; }
+        if (p.k === "photo") return;
         if (typeof p.i !== "string" || typeof p.n !== "string") return;
+        dbgN.msg++;
         if (!wayPeople[p.i] || wayPeople[p.i].t < p.t) { wayPeople[p.i] = p; renderWay(); }
-      } catch (e) {}
+        dbg("rx MSG from " + (p.n || "?").slice(0,16) + " · msgs=" + dbgN.msg + " people=" + Object.keys(wayPeople).length);
+      } catch (e) { dbg("rx parse-error"); }
     };
-    waySrc.onerror = () => {};
+    waySrc.onerror = () => dbg("STREAM error · state=" + (waySrc ? waySrc.readyState : "?") + " (0=conn,1=open,2=closed)");
     if (!wayTimer) wayTimer = setInterval(renderWay, 20000);
     renderWay();
   } catch (e) { $("bNote").textContent = "Live updates aren't supported on this browser."; }
